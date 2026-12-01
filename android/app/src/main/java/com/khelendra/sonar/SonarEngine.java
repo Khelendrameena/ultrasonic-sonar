@@ -38,6 +38,7 @@ public class SonarEngine implements Runnable {
     public volatile double currentEnergy = 0;
     public volatile double lowerEnergy = 0;
     public volatile double upperEnergy = 0;
+    public volatile double carrierDbfs = -120;        // approx absolute level of the carrier at the mic
     public volatile String error = null;
     public volatile float[] spectrumDb = null;        // dB relative to carrier peak, bins 0..FFT_SIZE/2-1
 
@@ -77,6 +78,7 @@ public class SonarEngine implements Runnable {
 
     private void beginCalibration() {
         baseline = 0;
+        emaLower = 0; emaUpper = 0;
         calibSum = 0; calibFrames = 0;
         calibrating = true;
         calibEndMs = System.currentTimeMillis() + 3000;
@@ -166,14 +168,25 @@ public class SonarEngine implements Runnable {
         cleanup();
     }
 
+    // EMA-smoothed sideband peaks (v1.1: peak metric, not band average —
+    // a walking person's Doppler energy sits in a few bins, averaging over
+    // the whole band diluted it ~10x and detection never fired)
+    private double emaLower = 0, emaUpper = 0;
+
     private void processFrame(float[] mag) {
         double binHz = (double) SAMPLE_RATE / FFT_SIZE;
         int f0 = carrierHz;
-        double lower = bandAvg(mag, binHz, f0 - 150, f0 - 10);
-        double upper = bandAvg(mag, binHz, f0 + 10, f0 + 150);
-        lowerEnergy = lower;
-        upperEnergy = upper;
-        double total = (lower + upper) / 2.0;
+        // absolute carrier level at the mic (health check for speaker->mic loop)
+        double centerPeak = bandPeak(mag, binHz, f0 - 10, f0 + 10);
+        carrierDbfs = 20.0 * Math.log10(Math.max(centerPeak, 1e-9) / (FFT_SIZE / 4.0));
+
+        double lowerPk = bandPeak(mag, binHz, f0 - 150, f0 - 10);
+        double upperPk = bandPeak(mag, binHz, f0 + 10, f0 + 150);
+        emaLower = 0.5 * lowerPk + 0.5 * emaLower;
+        emaUpper = 0.5 * upperPk + 0.5 * emaUpper;
+        lowerEnergy = emaLower;
+        upperEnergy = emaUpper;
+        double total = (emaLower + emaUpper) / 2.0;
         currentEnergy = total;
 
         if (calibrating) {
@@ -198,12 +211,12 @@ public class SonarEngine implements Runnable {
 
         if (!detected && aboveFrames >= 3) {
             detected = true;
-            if (upper > lower * 1.2) direction = "Approaching ↑";
-            else if (lower > upper * 1.2) direction = "Moving Away ↓";
+            if (emaUpper > emaLower * 1.2) direction = "Approaching ↑";
+            else if (emaLower > emaUpper * 1.2) direction = "Moving Away ↓";
             else direction = "Motion";
         } else if (detected) {
-            if (upper > lower * 1.2) direction = "Approaching ↑";
-            else if (lower > upper * 1.2) direction = "Moving Away ↓";
+            if (emaUpper > emaLower * 1.2) direction = "Approaching ↑";
+            else if (emaLower > emaUpper * 1.2) direction = "Moving Away ↓";
             else direction = "Motion";
             if (belowFrames >= 12) {
                 detected = false;
@@ -213,13 +226,18 @@ public class SonarEngine implements Runnable {
         }
     }
 
-    private double bandAvg(float[] mag, double binHz, int fromHz, int toHz) {
+    private double bandPeak(float[] mag, double binHz, int fromHz, int toHz) {
         int a = Math.max(1, (int) Math.round(fromHz / binHz));
         int b = Math.min(mag.length - 1, (int) Math.round(toHz / binHz));
         if (b <= a) return 0;
-        double sum = 0;
-        for (int k = a; k <= b; k++) sum += mag[k];
-        return sum / (b - a + 1);
+        double peak = 0;
+        for (int k = a; k <= b; k++) if (mag[k] > peak) peak = mag[k];
+        return peak;
+    }
+
+    /** Re-run the 3 s baseline calibration (e.g. after moving the phone). */
+    public void recalibrate() {
+        if (running) beginCalibration();
     }
 
     // ---------- emitter ----------

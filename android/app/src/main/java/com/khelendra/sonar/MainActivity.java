@@ -11,16 +11,22 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.CompoundButton;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
+import android.widget.Switch;
 import android.widget.TextView;
+import android.os.Vibrator;
 
 public class MainActivity extends Activity {
 
     private final SonarEngine engine = new SonarEngine();
+    private final SirenPlayer siren = new SirenPlayer();
     private TextView statusView, directionView, readingsView, sensLabel;
     private SpectrumView spectrum;
     private Button toggleBtn;
+    private Switch sirenSwitch;
+    private boolean wasDetected = false;
     private final Button[] carrierBtns = new Button[4];
     private final int[] carriers = {18500, 19000, 19500, 20000};
     private final Handler handler = new Handler();
@@ -94,19 +100,41 @@ public class MainActivity extends Activity {
         root.addView(sensLabel);
 
         SeekBar sensBar = new SeekBar(this);
-        sensBar.setMax(65);                       // multiplier 1.5x .. 8.0x in 0.1 steps
-        sensBar.setProgress(15);                  // default 3.0x
+        sensBar.setMax(47);                       // multiplier 1.3x .. 6.0x in 0.1 steps
+        sensBar.setProgress(7);                   // default 2.0x
         sensBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
-                engine.multiplier = 1.5 + p * 0.1;
+                engine.multiplier = 1.3 + p * 0.1;
                 updateSensLabel();
             }
             @Override public void onStartTrackingTouch(SeekBar sb) {}
             @Override public void onStopTrackingTouch(SeekBar sb) {}
         });
         root.addView(sensBar);
-        engine.multiplier = 3.0;
+        engine.multiplier = 2.0;
         updateSensLabel();
+
+        sirenSwitch = new Switch(this);
+        sirenSwitch.setText("Detection par siren + vibration");
+        sirenSwitch.setTextColor(Color.WHITE);
+        sirenSwitch.setTextSize(15);
+        sirenSwitch.setChecked(true);
+        sirenSwitch.setPadding(0, 18, 0, 0);
+        sirenSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override public void onCheckedChanged(CompoundButton b, boolean on) {
+                if (!on) { siren.stop(); stopVibration(); }
+            }
+        });
+        root.addView(sirenSwitch);
+
+        Button recalBtn = new Button(this);
+        recalBtn.setText("↻ Recalibrate (phone hilaya ho to)");
+        recalBtn.setTextSize(14);
+        recalBtn.setOnClickListener(v -> engine.recalibrate());
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rLp.setMargins(0, 14, 0, 0);
+        root.addView(recalBtn, rLp);
 
         TextView carLabel = new TextView(this);
         carLabel.setText("Carrier frequency (speaker kamzor ho to kam wala chuno):");
@@ -150,12 +178,16 @@ public class MainActivity extends Activity {
         info.setTextSize(13);
         info.setTextColor(Color.rgb(160, 165, 180));
         info.setPadding(0, 26, 0, 0);
-        info.setText("Test kaise karein: phone ko table par rakho, media volume FULL rakho, "
-                + "Start dabao. 3 second bilkul shaant raho (calibration). Phir kamre me chalo ya "
-                + "phone ki taraf haath hilao — orange/teal sidebands uthengi aur HUMAN DETECTED ayega.\n\n"
-                + "Sach baat: range ~1–4 meter (phone ke speaker/mic par nirbhar). Kuch phones 19–20 kHz "
-                + "kamzor bajate hain — tab 18.5 kHz wala carrier try karo. Kuch logo ko (khaas kar baccho ko) "
-                + "18.5 kHz halka sunai de sakta hai, aur pets ko bhi. Screen on rehti hai jab tak sonar chale.");
+        info.setText("Test kaise karein (HAATH ME MAT PAKDO): phone ko TABLE par rakho, khud 2–3 meter "
+                + "door khade ho jao, media volume FULL rakho, Start dabao. 3 second bilkul shaant "
+                + "(calibration). Phir kamre me andar aao ya chalo — sidebands uthengi, HUMAN DETECTED "
+                + "ayega aur siren bajega.\n\n"
+                + "Carrier level reading dekho: -20 se -45 dB achha hai. -60 dB se neeche dikhe to "
+                + "speaker 19 kHz kamzor baja raha hai — 18.5 kHz carrier try karo.\n\n"
+                + "Sach baat: ye Doppler hai — CHALTA/HILTA hua insaan pakadta hai. Bilkul pathar ki "
+                + "tarah still baithe insaan ka koi Doppler shift nahi banta, wo detect nahi hoga — "
+                + "ye physics hai, kisi bhi sonar app se nahi hota. Range ~1–4 meter. Screen on "
+                + "rehti hai jab tak sonar chale.");
         root.addView(info);
 
         setContentView(root);
@@ -176,6 +208,9 @@ public class MainActivity extends Activity {
     private void toggleSonar() {
         if (engine.running) {
             engine.stop();
+            siren.stop();
+            stopVibration();
+            wasDetected = false;
             toggleBtn.setText("▶ START SONAR");
             toggleBtn.setBackgroundColor(Color.rgb(27, 120, 50));
             return;
@@ -199,7 +234,31 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void startVibration() {
+        try {
+            Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (v != null) v.vibrate(new long[]{0, 300, 200, 300, 200}, 0);
+        } catch (Exception ignored) {}
+    }
+
+    private void stopVibration() {
+        try {
+            Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (v != null) v.cancel();
+        } catch (Exception ignored) {}
+    }
+
     private void refreshUi() {
+        // siren + vibration follow detection state
+        boolean nowDetected = engine.running && !engine.calibrating && engine.detected;
+        if (nowDetected && !wasDetected) {
+            if (sirenSwitch.isChecked()) { siren.start(); startVibration(); }
+        } else if (!nowDetected && wasDetected) {
+            siren.stop();
+            stopVibration();
+        }
+        wasDetected = nowDetected;
+
         if (engine.error != null) {
             statusView.setText("ERROR");
             statusView.setTextColor(Color.RED);
@@ -230,9 +289,12 @@ public class MainActivity extends Activity {
             directionView.setText("");
         }
         double ratio = engine.baseline > 0 ? engine.currentEnergy / engine.baseline : 0;
+        String levelNote = engine.carrierDbfs >= -45 ? "achha signal"
+                : (engine.carrierDbfs >= -60 ? "thoda kamzor" : "BAHUT kamzor — 18.5 kHz try karo / volume full karo");
         readingsView.setText(String.format(
-                "Carrier: %d Hz @ 48 kHz, FFT 8192 (%.1f Hz/bin)\nSideband energy: %.4f  |  Baseline: %.4f  |  Ratio: %.2fx (trigger %.1fx)",
+                "Carrier: %d Hz @ 48 kHz, FFT 8192 (%.1f Hz/bin)\nCarrier level: %.0f dB (%s)\nSideband peak: %.4f  |  Baseline: %.4f  |  Ratio: %.2fx (trigger %.1fx)",
                 engine.carrierHz, SonarEngine.SAMPLE_RATE * 1.0 / SonarEngine.FFT_SIZE,
+                engine.carrierDbfs, levelNote,
                 engine.currentEnergy, engine.baseline, ratio, engine.multiplier));
     }
 
@@ -253,6 +315,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         engine.stop();
+        siren.stop();
+        stopVibration();
         super.onDestroy();
     }
 }
